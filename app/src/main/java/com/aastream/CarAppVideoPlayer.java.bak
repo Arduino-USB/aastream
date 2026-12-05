@@ -1,0 +1,355 @@
+package com.aastream;
+
+import android.content.Context;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.SeekBar;
+
+import org.videolan.libvlc.LibVLC;
+import org.videolan.libvlc.Media;
+import org.videolan.libvlc.MediaPlayer;
+import org.videolan.libvlc.util.VLCVideoLayout;
+
+import java.io.File;
+import java.util.ArrayList;
+
+public class CarAppVideoPlayer extends CarAppModule {
+
+	public static final String ACTION_PLAY_VIDEO = "PLAYVIDEO";
+	public static final String ACTION_PLAY = "PLAY";
+	public static final String ACTION_PAUSE = "PAUSE";
+	public static final String ACTION_SEEK_POSITION = "SEEK_POSITION";
+
+	private static final long CONTROLS_HIDE_DELAY_MS = 5000L;
+
+	private View screen;
+	private View controlsOverlay;
+	private Button playPauseButton;
+	private SeekBar seekBar;
+
+	private MediaPlayer mediaPlayer = null;
+	private LibVLC libVLC = null;
+
+	private final Handler uiHandler = new Handler(Looper.getMainLooper());
+	private boolean isUserSeeking = false;
+	private boolean isApplyingRemoteAction = false;
+
+	private final Runnable hideControlsRunnable = () -> {
+		if (controlsOverlay != null) {
+			controlsOverlay.setVisibility(View.GONE);
+		}
+	};
+
+	private final Runnable updateProgressRunnable = new Runnable() {
+		@Override
+		public void run() {
+			if (mediaPlayer != null && seekBar != null && !isUserSeeking && mediaPlayer.isPlaying()) {
+				float pos = mediaPlayer.getPosition();
+				if (pos >= 0f) {
+					isApplyingRemoteAction = true;
+					try {
+						seekBar.setProgress(Math.round(pos * 1000f));
+					} finally {
+						isApplyingRemoteAction = false;
+					}
+				}
+			}
+			uiHandler.postDelayed(this, 500L);
+		}
+	};
+
+	public static class VideoMetadata {
+
+		public VideoMetadata(File file, Long offset) {
+			this.file = file;
+			this.offset = offset;
+		}
+
+		public File file;
+		public Long offset;
+	}
+
+	public CarAppVideoPlayer(Context context, ViewGroup containerRoot) {
+		super(context, containerRoot);
+	}
+
+	private void initVideoPlayer() {
+		if (screen == null) {
+			Log.d("CarAppVideoPlayer", "Error, you must call open() first before calling playVideo");
+			return;
+		}
+
+		if (mediaPlayer != null) {
+			return;
+		}
+
+		ArrayList<String> options = new ArrayList<>();
+		options.add("--vout=android-display");
+		options.add("--aout=opensles");
+
+		libVLC = new LibVLC(getContext(), options);
+		mediaPlayer = new MediaPlayer(libVLC);
+
+		VLCVideoLayout videoLayout = screen.findViewById(R.id.vlc_video_layout);
+		mediaPlayer.attachViews(videoLayout, null, false, false);
+
+		initControls(videoLayout);
+	}
+
+	private void initControls(VLCVideoLayout videoLayout) {
+		controlsOverlay = screen.findViewById(R.id.controls_overlay);
+		playPauseButton = screen.findViewById(R.id.play_pause_button);
+		seekBar = screen.findViewById(R.id.video_seek_bar);
+
+		if (playPauseButton != null) {
+			playPauseButton.setOnClickListener(v -> {
+				showControlsAndResetTimer();
+				if (mediaPlayer == null) return;
+
+				if (mediaPlayer.isPlaying()) {
+					pause();
+				} else {
+					play();
+				}
+			});
+		}
+
+		if (seekBar != null) {
+			seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+				@Override
+				public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+					if (isApplyingRemoteAction) return;
+					if (fromUser) {
+						showControlsAndResetTimer();
+						seekToPosition(progress / 1000f);
+					}
+				}
+
+				@Override
+				public void onStartTrackingTouch(SeekBar bar) {
+					isUserSeeking = true;
+					uiHandler.removeCallbacks(hideControlsRunnable);
+				}
+
+				@Override
+				public void onStopTrackingTouch(SeekBar bar) {
+					isUserSeeking = false;
+					if (!isApplyingRemoteAction) {
+						seekToPosition(bar.getProgress() / 1000f);
+					}
+					showControlsAndResetTimer();
+				}
+			});
+		}
+
+		View.OnTouchListener wakeControlsListener = (v, event) -> {
+			if (event.getAction() == MotionEvent.ACTION_DOWN) {
+				showControlsAndResetTimer();
+			}
+			return false;
+		};
+
+		screen.setOnTouchListener(wakeControlsListener);
+		if (videoLayout != null) {
+			videoLayout.setOnTouchListener(wakeControlsListener);
+		}
+
+		showControlsAndResetTimer();
+		uiHandler.removeCallbacks(updateProgressRunnable);
+		uiHandler.post(updateProgressRunnable);
+	}
+
+	// --- Public playback endpoints ---
+
+	public void play() {
+		playInternal(true);
+	}
+
+	public void applyRemotePlay() {
+		playInternal(false);
+	}
+
+	private void playInternal(boolean broadcast) {
+		if (mediaPlayer == null) return;
+		mediaPlayer.play();
+		updatePlayPauseLabel(true);
+		if (broadcast && !isApplyingRemoteAction) {
+			ActionServer.trigger(ACTION_PLAY, null);
+		}
+	}
+
+	public void pause() {
+		pauseInternal(true);
+	}
+
+	public void applyRemotePause() {
+		pauseInternal(false);
+	}
+
+	private void pauseInternal(boolean broadcast) {
+		if (mediaPlayer == null) return;
+		if (mediaPlayer.isPlaying()) {
+			mediaPlayer.pause();
+		}
+		updatePlayPauseLabel(false);
+		if (broadcast && !isApplyingRemoteAction) {
+			ActionServer.trigger(ACTION_PAUSE, null);
+		}
+	}
+
+	public void togglePlayPause() {
+		if (mediaPlayer == null) return;
+		if (mediaPlayer.isPlaying()) {
+			pause();
+		} else {
+			play();
+		}
+	}
+
+	public void seekToPosition(float position) {
+		seekToPositionInternal(position, true);
+	}
+
+	public void applyRemoteSeekPosition(float position) {
+		seekToPositionInternal(position, false);
+	}
+
+	private void seekToPositionInternal(float position, boolean broadcast) {
+		float clamped = Math.max(0f, Math.min(1f, position));
+		if (mediaPlayer != null) {
+			mediaPlayer.setPosition(clamped);
+		}
+		if (seekBar != null && !isUserSeeking) {
+			isApplyingRemoteAction = true;
+			try {
+				seekBar.setProgress(Math.round(clamped * 1000f));
+			} finally {
+				isApplyingRemoteAction = false;
+			}
+		}
+		if (broadcast && !isApplyingRemoteAction) {
+			ActionServer.trigger(ACTION_SEEK_POSITION, clamped);
+		}
+	}
+
+	public void seekToTime(long timeMs) {
+		if (mediaPlayer == null) return;
+		mediaPlayer.setTime(Math.max(0L, timeMs));
+		long length = mediaPlayer.getLength();
+		if (length > 0L) {
+			seekToPosition(Math.max(0f, Math.min(1f, (float) timeMs / (float) length)));
+		}
+	}
+
+	private void updatePlayPauseLabel(boolean isPlaying) {
+		if (playPauseButton != null) {
+			playPauseButton.setText(isPlaying ? "Pause" : "Play");
+		}
+	}
+
+	public void playVideo(File videoFile) {
+		playVideo(new VideoMetadata(videoFile, null), true);
+	}
+
+	public void playVideo(VideoMetadata metadata) {
+		playVideo(metadata, true);
+	}
+
+	public void applyRemotePlayVideo(VideoMetadata metadata) {
+		playVideo(metadata, false);
+	}
+
+	private void playVideo(VideoMetadata metadata, boolean broadcast) {
+		if (metadata == null || metadata.file == null) {
+			Log.e("CarAppVideoPlayer", "Invalid video metadata or file");
+			return;
+		}
+
+		if (screen == null) {
+			open();
+		}
+		initVideoPlayer();
+		if (mediaPlayer == null || libVLC == null) {
+			return;
+		}
+
+		Media media = new Media(libVLC, Uri.fromFile(metadata.file));
+		media.setHWDecoderEnabled(true, false);
+		mediaPlayer.setMedia(media);
+		media.release();
+
+		updatePlayPauseLabel(true);
+		if (seekBar != null) {
+			isApplyingRemoteAction = true;
+			try {
+				seekBar.setProgress(0);
+			} finally {
+				isApplyingRemoteAction = false;
+			}
+		}
+
+		mediaPlayer.play();
+
+		if (metadata.offset != null && metadata.offset > 0L) {
+			mediaPlayer.setTime(metadata.offset);
+		}
+
+		showControlsAndResetTimer();
+
+		if (broadcast && !isApplyingRemoteAction) {
+			ActionServer.trigger(ACTION_PLAY_VIDEO, metadata);
+		}
+	}
+
+	private void showControlsAndResetTimer() {
+		if (controlsOverlay != null) {
+			controlsOverlay.setVisibility(View.VISIBLE);
+		}
+		uiHandler.removeCallbacks(hideControlsRunnable);
+		uiHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_DELAY_MS);
+	}
+
+	public void destroyVideoPlayer() {
+		uiHandler.removeCallbacks(hideControlsRunnable);
+		uiHandler.removeCallbacks(updateProgressRunnable);
+
+		if (mediaPlayer != null) {
+			if (mediaPlayer.isPlaying()) {
+				mediaPlayer.stop();
+			}
+			if (mediaPlayer.getVLCVout().areViewsAttached()) {
+				mediaPlayer.detachViews();
+			}
+			mediaPlayer.release();
+			mediaPlayer = null;
+		}
+
+		if (libVLC != null) {
+			libVLC.release();
+			libVLC = null;
+		}
+
+		controlsOverlay = null;
+		playPauseButton = null;
+		seekBar = null;
+		screen = null;
+	}
+
+	@Override
+	public void open() {
+		screen = inflateScreen(R.layout.carapp_video_player_screen);
+
+		if (screen == null) {
+			Log.e("CarAppVideoPlayer", "Something went wrong inflating carapp_video_player_screen");
+			return;
+		}
+
+		Log.d("CarAppVideoPlayer", "Started video player");
+	}
+}
